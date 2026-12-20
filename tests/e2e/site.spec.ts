@@ -8,11 +8,17 @@ import { readdirSync, readFileSync } from "node:fs";
 import { BRIEFS, BRIEF_LOCALES, COMPARE_PAGES, DOC_PAGES, ENDONYMS, LOCALE_HOMES, PRIVACY_LOCALES, PRODUCTION_LOCALES, TRANSLATIONS, langTag, peerIn, routesOf } from "../../src/lib/site.ts";
 import { TABLES } from "../../src/lib/i18n.ts";
 
-// The themes the site serves. The picker's own list is in a .svelte module, which Playwright cannot import; the test
-// of the picker holds its option count to this number.
+// The themes the site serves. Lily can ship a theme before its picker bar offers it.
 const THEMES = readdirSync("static/assets/themes")
   .filter((f) => f.endsWith(".css"))
   .map((f) => f.replace(/\.css$/, ""));
+
+// The themes the picker offers. The list is in a .svelte module, which Playwright cannot import, so it is read as text.
+const OFFERED = [
+  .../DEFAULT_THEMES[^=]*= \[([^\]]*)\]/
+    .exec(readFileSync("node_modules/@lilydesignsystem/svelte-picker-bar/dist/PickerBar.svelte", "utf8"))![1]!
+    .matchAll(/"([^"]+)"/g),
+].map((m) => m[1]!);
 
 const docRoutes = ["/", ...DOC_PAGES.map((d) => `/${d.slug}/`), ...COMPARE_PAGES.map((c) => `/compare/${c}/`)];
 const indexRoutes = BRIEF_LOCALES.map((l) => `/${l}/for/`);
@@ -30,7 +36,7 @@ const ceo = (locale: string) => peerIn(locale, BRIEFS.find((b) => b.slug === "ch
 /** Load a page under a colour scheme and wait until ThemePicker has applied the matching Lily theme. */
 async function open(page: Page, route: string, scheme: "light" | "dark") {
   await page.emulateMedia({ colorScheme: scheme });
-  await page.goto(route, { waitUntil: "networkidle" });
+  await page.goto(route, { waitUntil: "load" });
   await page.waitForFunction(
     (t) =>
       document.documentElement.dataset.theme === t &&
@@ -335,16 +341,33 @@ test("the header carries the full picker bar, on a document and on a brief", asy
   }
 });
 
-test("the theme picker offers every Lily theme and applies one", async ({ page }) => {
+test("the theme picker offers every theme of Lily's picker bar, each with a stylesheet, and applies one", async ({ page }) => {
+  expect(OFFERED.filter((t) => !THEMES.includes(t))).toEqual([]);
   await open(page, "/", "light");
   await page.getByRole("button", { name: "Theme", exact: true }).click();
-  await expect(page.locator(".theme-picker-option")).toHaveCount(THEMES.length + 1);
+  await expect(page.locator(".theme-picker-option")).toHaveCount(OFFERED.length + 1);
   const first = page.locator(".theme-picker-option").first();
   await expect(first).toHaveText(/Follow this device/);
   await expect(first).toHaveAttribute("aria-selected", "true");
   await page.locator(".theme-picker-option").filter({ hasText: /^Nord$/ }).click();
   await expect(page.locator("html")).toHaveAttribute("data-theme", "nord");
 });
+
+for (const [name, slug] of [
+  ["NHS Wales DHCW Light", "united-kingdom-national-health-service-wales-dhcw-design-system"],
+  ["NHS Wales DHCW Dark", "united-kingdom-national-health-service-wales-dhcw-design-system-dark"],
+] as const)
+  test(`the home page's theme picker offers ${name} and applies it`, async ({ page }) => {
+    await open(page, "/", "light");
+    await page.getByRole("button", { name: "Theme", exact: true }).click();
+    await page.getByRole("option", { name, exact: true }).click();
+    await page.waitForFunction(
+      (t) =>
+        document.documentElement.dataset.theme === t &&
+        [...document.styleSheets].some((s) => (s.href ?? "").endsWith(`/assets/themes/${t}.css`)),
+      slug,
+    );
+  });
 
 // docs/privacy-notice.md: nothing is kept until the reader makes a choice, and a choice keeps only what the notice
 // names for it.
@@ -482,10 +505,10 @@ test("the time-zone picker lists zones and records the choice on <html>", async 
 });
 
 // Every theme the picker offers, over the header and the running text of one document.
-for (const theme of THEMES)
+for (const theme of OFFERED)
   test(`the ${theme} theme passes axe`, async ({ page }) => {
     await page.addInitScript((t) => localStorage.setItem("lily-theme", t), theme);
-    await page.goto("/install/", { waitUntil: "networkidle" });
+    await page.goto("/install/", { waitUntil: "load" });
     await page.waitForFunction(
       (t) =>
         document.documentElement.dataset.theme === t &&
@@ -560,4 +583,76 @@ test("a locale's footer links to the notice in that locale, and the language but
   await page.locator(".locale-picker-option").filter({ hasText: ENDONYMS["ar"] ?? "العربية" }).first().click();
   await expect(page).toHaveURL(/\/ar-001\/privacy\/$/);
   await expect(page.locator("html")).toHaveAttribute("dir", "rtl");
+});
+
+test("home pages and /faq/ emit valid Schema.org JSON-LD with zero CSP violations", async ({ page }) => {
+  const csp: string[] = [];
+  page.on("console", (m) => {
+    if (/Content Security Policy/i.test(m.text())) csp.push(m.text());
+  });
+
+  for (const route of ["/", "/ar-001/"]) {
+    await open(page, route, "light");
+    const raw = await page.locator('head script[type="application/ld+json"]').textContent();
+    expect(raw, route).toBeTruthy();
+    const ld = JSON.parse(raw!) as { "@context": string; "@graph": Array<Record<string, unknown>> };
+    expect(ld["@context"]).toBe("https://schema.org");
+    const types = ld["@graph"].flatMap((node) =>
+      Array.isArray(node["@type"]) ? node["@type"] : [node["@type"]],
+    );
+    expect(types).toContain("SoftwareApplication");
+    expect(types).toContain("WebSite");
+  }
+
+  await open(page, "/faq/", "light");
+  const faqRaw = await page.locator('head script[type="application/ld+json"]').textContent();
+  expect(faqRaw).toBeTruthy();
+  const faq = JSON.parse(faqRaw!) as {
+    "@context": string;
+    "@type": string;
+    mainEntity: Array<{ "@type": string; name: string; acceptedAnswer: { "@type": string; text: string } }>;
+  };
+  expect(faq["@context"]).toBe("https://schema.org");
+  expect(faq["@type"]).toBe("FAQPage");
+  const headings = (await page.locator("article h3").allTextContents()).map((s) => s.trim());
+  expect(faq.mainEntity.length).toBeGreaterThan(5);
+  expect(faq.mainEntity.map((q) => q.name)).toEqual(headings);
+  for (const q of faq.mainEntity) {
+    expect(q["@type"]).toBe("Question");
+    expect(q.acceptedAnswer["@type"]).toBe("Answer");
+    expect(q.acceptedAnswer.text.length).toBeGreaterThan(10);
+  }
+  expect(csp).toEqual([]);
+});
+
+test("search indexes are split per locale and locale search uses the locale's own UI chrome", async ({
+  request,
+  page,
+}) => {
+  const rootRes = await request.get("/search-index.json");
+  expect(rootRes.status()).toBe(200);
+  const rootBuf = await rootRes.body();
+  expect(rootBuf.byteLength, "root search index stays small").toBeLessThan(400 * 1024);
+  const rootEntries = JSON.parse(rootBuf.toString("utf8")) as Array<{ locale: string | null; route: string }>;
+  expect(rootEntries.length).toBeGreaterThan(5);
+  expect(rootEntries.every((e) => e.locale === null)).toBe(true);
+  expect(rootEntries.some((e) => e.route === "/faq/")).toBe(true);
+
+  for (const locale of ["ar-001", "cy-gb"]) {
+    const res = await request.get(`/${locale}/search-index.json`);
+    expect(res.status(), locale).toBe(200);
+    const buf = await res.body();
+    expect(buf.byteLength, `${locale} search index stays small`).toBeLessThan(150 * 1024);
+    const entries = JSON.parse(buf.toString("utf8")) as Array<{ locale: string | null }>;
+    expect(entries.length).toBeGreaterThan(10);
+    expect(entries.every((e) => e.locale === locale)).toBe(true);
+  }
+
+  await open(page, "/cy-gb/for/", "light");
+  await page.getByRole("button", { name: TABLES.cy!.search, exact: true }).first().click();
+  await page.getByRole("searchbox", { name: TABLES.cy!["search.input"] }).fill("risg");
+  await page.keyboard.press("Enter");
+  await expect(page).toHaveURL(/\/cy-gb\/search\/\?risg$/);
+  await expect(page.locator("h1")).toContainText(TABLES.cy!.search);
+  await expect(page.locator(".results a").first()).toHaveAttribute("href", /\/cy-gb\/for\//);
 });
